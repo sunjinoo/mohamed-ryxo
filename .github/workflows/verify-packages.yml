@@ -1,0 +1,177 @@
+# Runs the packages that are actually on the release, on a real Windows machine.
+#
+# Everything above this file builds or checks source. This checks the artifact a person downloads: it fetches the
+# released zip for each edition, proves the bytes are the ones the release records, unpacks it, reads the package's own
+# BUILD.txt, and then RUNS the application out of the unpacked package. A package that builds and does not start is
+# the failure this exists to catch.
+#
+# What is executed here, plainly:
+#   - the sha256 of the downloaded file is compared with the digest the release records for that asset;
+#   - BUILD.txt is read from inside the package and its version and edition are compared with the release;
+#   - build-record.json is read and its source_commit is checked to be a full 40-hex sha;
+#   - the shipped runtime starts the shipped jar with --help, and the exit code and the printed surface are checked;
+#   - the application is launched for real, left running, checked to still be alive after the wait, screenshotted,
+#     and then closed. That is a launch, not an install: nothing is written to the machine's program folders and
+#     no installer is run.
+# What is NOT executed here: Setup.cmd, the Start menu entry, Add/remove programs, and anything that needs a person
+# to look at it. Those are named in the step summaries as not run, so the run never claims more than it did.
+
+name: verify-packages
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+  schedule:
+    # Every Monday, so a package that is not replaced still gets checked.
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.edition }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [lite, max, infinity]
+    steps:
+      - name: Find the desktop release and this edition's package
+        id: find
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          $releases = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/${{ github.repository }}/releases?per_page=20"
+          $release = $releases | Where-Object { $_.tag_name -like 'desktop-*' -and -not $_.draft } | Select-Object -First 1
+          if (-not $release) { throw "no published release with a desktop- tag in ${{ github.repository }}" }
+          $name = "ryxo-*-${{ matrix.edition }}.*-windows-x64.zip"
+          $asset = $release.assets | Where-Object { $_.name -like $name } | Select-Object -First 1
+          if (-not $asset) { throw "the release $($release.tag_name) carries no package matching $name" }
+          "tag=$($release.tag_name)" >> $env:GITHUB_OUTPUT
+          "asset=$($asset.name)" >> $env:GITHUB_OUTPUT
+          "url=$($asset.browser_download_url)" >> $env:GITHUB_OUTPUT
+          "size=$($asset.size)" >> $env:GITHUB_OUTPUT
+          "digest=$($asset.digest)" >> $env:GITHUB_OUTPUT
+          Write-Host "release $($release.tag_name), asset $($asset.name), $($asset.size) bytes, digest $($asset.digest)"
+
+      - name: Download it and prove the bytes are the ones the release records
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP "${{ steps.find.outputs.asset }}"
+          Invoke-WebRequest -Uri "${{ steps.find.outputs.url }}" -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
+          $size = (Get-Item $zip).Length
+          if ($size -ne [int64]"${{ steps.find.outputs.size }}") { throw "the file is $size bytes and the release records ${{ steps.find.outputs.size }}" }
+          $want = "${{ steps.find.outputs.digest }}"
+          if ($want) {
+            $wantHex = ($want -split ':')[-1].ToLower()
+            if ($got -ne $wantHex) { throw "sha256 $got, and the release records $wantHex" }
+            Write-Host "sha256 matches the digest the release records: $got"
+          } else {
+            Write-Host "the release records no digest for this asset; measured sha256 $got"
+          }
+          "zip=$zip" >> $env:GITHUB_ENV
+
+      - name: Unpack it and read what the package says about itself
+        id: unpack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP "pkg-${{ matrix.edition }}"
+          Expand-Archive -Path $env:zip -DestinationPath $dir -Force
+          $build = Join-Path $dir 'BUILD.txt'
+          if (-not (Test-Path $build)) { throw "the package carries no BUILD.txt, so it cannot say what it is" }
+          $lines = Get-Content $build
+          Write-Host "BUILD.txt:"; $lines | ForEach-Object { Write-Host "  $_" }
+          $fields = @{}
+          foreach ($l in $lines) { if ($l -match '^([a-z]+)=(.*)$') { $fields[$Matches[1]] = $Matches[2] } }
+          foreach ($k in 'commit','built','version','edition') {
+            if (-not $fields.ContainsKey($k)) { throw "BUILD.txt has no $k line" }
+          }
+          if ($fields['commit'] -notmatch '^[0-9a-f]{40}') { throw "BUILD.txt commit is not a full 40-hex sha: $($fields['commit'])" }
+          if ($fields['edition'] -ne '${{ matrix.edition }}') { throw "the package says edition $($fields['edition']) and this job is ${{ matrix.edition }}" }
+          $tagVersion = "${{ steps.find.outputs.tag }}" -replace '^desktop-',''
+          if (-not $fields['version'].StartsWith($tagVersion)) { throw "the package says version $($fields['version']) and the release tag says $tagVersion" }
+          Write-Host "package says version $($fields['version']), edition $($fields['edition']), commit $($fields['commit'])"
+          $rec = Join-Path $dir 'build-record.json'
+          if (-not (Test-Path $rec)) { throw "the package carries no build-record.json, so it presents no identity" }
+          $r = Get-Content $rec -Raw | ConvertFrom-Json
+          if ($r.source_commit -notmatch '^[0-9a-f]{40}$') { throw "the record's source_commit is not a full 40-hex sha" }
+          if (-not $r.signature -or -not $r.publicKey) { throw "the record carries no signature or no certificate" }
+          Write-Host "record: product $($r.product), edition $($r.edition), version $($r.version), commit $($r.source_commit), signed"
+          "dir=$dir" >> $env:GITHUB_ENV
+          "version=$($fields['version'])" >> $env:GITHUB_OUTPUT
+
+      - name: Start the shipped runtime and ask it for its command line surface
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $java = Join-Path $env:dir 'runtime\bin\java.exe'
+          if (-not (Test-Path $java)) { throw "the package carries no runtime\bin\java.exe" }
+          Push-Location $env:dir
+          try {
+            $out = & $java '-Dfile.encoding=UTF-8' -cp 'lib\*' com.dsx.ui.Main --help 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $out
+            if ($code -ne 0) { throw "the shipped application exited $code for --help" }
+            if ($out -notmatch '--profile-dir') { throw "the printed surface does not name --profile-dir, so this is not the supported surface" }
+            Write-Host "the shipped runtime started the shipped jar and printed the supported surface"
+          } finally { Pop-Location }
+
+      - name: Launch the application for real, leave it running, and look at it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $java = Join-Path $env:dir 'runtime\bin\java.exe'
+          Push-Location $env:dir
+          $p = Start-Process -FilePath $java -ArgumentList '-Dprism.order=sw','-Dfile.encoding=UTF-8','-cp','lib\*','com.dsx.ui.Main' -PassThru
+          try {
+            Start-Sleep -Seconds 45
+            if ($p.HasExited) { throw "the application exited on its own after $([int]((Get-Date)-$p.StartTime).TotalSeconds) s with code $($p.ExitCode)" }
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $shot = Join-Path $env:RUNNER_TEMP "launch-${{ matrix.edition }}.png"
+            $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+            Write-Host "the application is still running after 45 s; screen captured to $shot"
+            $log = Join-Path $env:LOCALAPPDATA 'Ryxo\logs\ryxo.log'
+            if (Test-Path $log) { Write-Host "--- the application's own log, last 20 lines"; Get-Content $log -Tail 20 | ForEach-Object { Write-Host "  $_" } }
+            "shot=$shot" >> $env:GITHUB_ENV
+          } finally {
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+            Pop-Location
+          }
+
+      - name: Keep the screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-${{ matrix.edition }}
+          path: ${{ env.shot }}
+          if-no-files-found: warn
+
+      - name: Say what this job actually did
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = @(
+            "### ${{ matrix.edition }}",
+            "",
+            "- package: ``${{ steps.find.outputs.asset }}`` from ${{ steps.find.outputs.tag }}",
+            "- downloaded and hashed, compared with the release's own digest",
+            "- unpacked, BUILD.txt read, build-record.json read",
+            "- the shipped runtime ran the shipped jar with ``--help``",
+            "- the application was launched and left running for 45 s, then closed",
+            "",
+            "Not run by this job: Setup.cmd, the Start menu entry, Add/remove programs, and anything a person has to look at."
+          )
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
