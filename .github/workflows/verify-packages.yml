@@ -94,6 +94,9 @@ jobs:
 
       - name: Download it and prove the bytes are the ones the release records
         shell: pwsh
+        env:
+          # A draft's asset is fetched through the API, and that needs the token; without it the request is a 401.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
           $zip = Join-Path $env:RUNNER_TEMP "${{ steps.find.outputs.asset }}"
