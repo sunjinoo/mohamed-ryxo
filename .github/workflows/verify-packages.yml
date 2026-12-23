@@ -70,6 +70,8 @@ jobs:
               $release = $all | Where-Object { $_.tag_name -eq $tag } | Select-Object -First 1
             }
             if (-not $release) { throw "no release named $tag in ${{ github.repository }}" }
+            # The list carries the release without its assets; the single-release read carries them, drafts included.
+            $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/${{ github.repository }}/releases/$($release.id)"
             if ($release.draft -and "${{ inputs.include_draft }}" -ne 'true') {
               throw "release $tag is a draft; pass include_draft=true to check a cut before it is published"
             }
