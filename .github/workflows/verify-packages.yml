@@ -20,6 +20,15 @@ name: verify-packages
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to check. Empty checks the newest published desktop- release.'
+        required: false
+        default: ''
+      include_draft:
+        description: 'Allow the tag above to name a draft, and fetch its assets with the token. For checking a cut before it is published.'
+        type: boolean
+        default: false
   release:
     types: [published]
   schedule:
@@ -47,9 +56,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
-          $releases = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/${{ github.repository }}/releases?per_page=20"
-          $release = $releases | Where-Object { $_.tag_name -like 'desktop-*' -and -not $_.draft } | Select-Object -First 1
-          if (-not $release) { throw "no published release with a desktop- tag in ${{ github.repository }}" }
+          $tag = '${{ inputs.tag }}'
+          if ($tag) {
+            $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag"
+            if ($release.draft -and "${{ inputs.include_draft }}" -ne 'true') {
+              throw "release $tag is a draft; pass include_draft=true to check a cut before it is published"
+            }
+            Write-Host "checking the release named by the dispatch input: $tag$(if ($release.draft) { ' (draft)' })"
+          } else {
+            $releases = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/${{ github.repository }}/releases?per_page=20"
+            $release = $releases | Where-Object { $_.tag_name -like 'desktop-*' -and -not $_.draft } | Select-Object -First 1
+            if (-not $release) { throw "no published release with a desktop- tag in ${{ github.repository }}" }
+          }
           $name = "ryxo-*-${{ matrix.edition }}.*-windows-x64.zip"
           $asset = $release.assets | Where-Object { $_.name -like $name } | Select-Object -First 1
           if (-not $asset) { throw "the release $($release.tag_name) carries no package matching $name" }
@@ -58,6 +76,7 @@ jobs:
           "url=$($asset.browser_download_url)" >> $env:GITHUB_OUTPUT
           "size=$($asset.size)" >> $env:GITHUB_OUTPUT
           "digest=$($asset.digest)" >> $env:GITHUB_OUTPUT
+          "api=$($asset.url)" >> $env:GITHUB_OUTPUT
           Write-Host "release $($release.tag_name), asset $($asset.name), $($asset.size) bytes, digest $($asset.digest)"
 
       - name: Download it and prove the bytes are the ones the release records
@@ -65,7 +84,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $zip = Join-Path $env:RUNNER_TEMP "${{ steps.find.outputs.asset }}"
-          Invoke-WebRequest -Uri "${{ steps.find.outputs.url }}" -OutFile $zip
+          if ("${{ inputs.include_draft }}" -eq 'true') {
+            # A draft's asset has no public download URL: it is fetched from the API with the run's own token, which
+            # is the only way to check a cut that has not been published yet.
+            Invoke-WebRequest -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' } -Uri "${{ steps.find.outputs.api }}" -OutFile $zip
+          } else {
+            Invoke-WebRequest -Uri "${{ steps.find.outputs.url }}" -OutFile $zip
+          }
           $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
           $size = (Get-Item $zip).Length
           if ($size -ne [int64]"${{ steps.find.outputs.size }}") { throw "the file is $size bytes and the release records ${{ steps.find.outputs.size }}" }
@@ -166,7 +191,7 @@ jobs:
           $summary = @(
             "### ${{ matrix.edition }}",
             "",
-            "- package: ``${{ steps.find.outputs.asset }}`` from ${{ steps.find.outputs.tag }}",
+            "- package: ``${{ steps.find.outputs.asset }}`` from ${{ steps.find.outputs.tag }}$(if ("${{ inputs.include_draft }}" -eq 'true') { ' (checked as a draft, before publication)' })",
             "- downloaded and hashed, compared with the release's own digest",
             "- unpacked, BUILD.txt read, build-record.json read",
             "- the shipped runtime ran the shipped jar with ``--help``",
