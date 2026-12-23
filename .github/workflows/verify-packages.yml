@@ -35,8 +35,11 @@ on:
     # Every Monday, so a package that is not replaced still gets checked.
     - cron: "0 4 * * 1"
 
+# contents: write, not read, and only because of the draft path: a draft release is visible to a token with push
+# access and to nobody else, so a read-only token cannot find the cut this workflow is asked to check before it is
+# published. Nothing here writes to the repository.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   verify:
@@ -58,7 +61,15 @@ jobs:
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
           $tag = '${{ inputs.tag }}'
           if ($tag) {
-            $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag"
+            $release = $null
+            try {
+              $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag"
+            } catch {
+              # A draft has no tag endpoint answer even with push access; it is only in the list.
+              $all = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/${{ github.repository }}/releases?per_page=100"
+              $release = $all | Where-Object { $_.tag_name -eq $tag } | Select-Object -First 1
+            }
+            if (-not $release) { throw "no release named $tag in ${{ github.repository }}" }
             if ($release.draft -and "${{ inputs.include_draft }}" -ne 'true') {
               throw "release $tag is a draft; pass include_draft=true to check a cut before it is published"
             }
